@@ -1,0 +1,181 @@
+name: WatchVuln Feishu Push
+
+on:
+  schedule:
+    # 北京时间 07:30 - 24:00 每 30 分钟一次（每天 34 次，约 1,020 分钟/月，在 2,000 分钟免费额度内）
+    - cron: '30 23 * * *'
+    - cron: '0,30 0-15 * * *'
+    - cron: '0 16 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'auto（无库初始化、有库增量推送）/ test（发送测试推送）/ reinit（重建基线库）'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - test
+          - reinit
+
+permissions:
+  contents: write
+
+concurrency:
+  group: watchvuln-run
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  WATCHVULN_VERSION: v2.7.0
+  SOURCES: avd,ti,oscs,threatbook,seebug,struts2,kev,venustech,chaitin
+  DB_FILE: data/vuln_v3.sqlite3
+  STATE_BRANCH: state
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Restore SQLite DB from state branch
+        run: |
+          mkdir -p data
+          if git ls-remote --exit-code --heads origin "${STATE_BRANCH}" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "${STATE_BRANCH}"
+            git show "origin/${STATE_BRANCH}:${DB_FILE}" > "${DB_FILE}" 2>/dev/null || rm -f "${DB_FILE}"
+          fi
+          if [ -f "${DB_FILE}" ]; then
+            sha256sum "${DB_FILE}" | awk '{print $1}' > /tmp/db.sha256.before
+          else
+            echo "" > /tmp/db.sha256.before
+          fi
+
+      - name: Cache watchvuln binary
+        id: cache-bin
+        uses: actions/cache@v4
+        with:
+          path: ./bin/watchvuln
+          key: watchvuln-linux-amd64-${{ env.WATCHVULN_VERSION }}
+
+      - name: Download watchvuln binary
+        if: steps.cache-bin.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p bin
+          curl -fsSL "https://github.com/zema1/watchvuln/releases/download/${WATCHVULN_VERSION}/watchvuln-linux-amd64" -o bin/watchvuln
+          chmod +x bin/watchvuln
+
+      - name: Validate Feishu secrets
+        env:
+          LARK_ACCESS_TOKEN: ${{ secrets.LARK_ACCESS_TOKEN }}
+          LARK_SECRET: ${{ secrets.LARK_SECRET }}
+        run: |
+          if [ -z "$LARK_ACCESS_TOKEN" ] || [ -z "$LARK_SECRET" ]; then
+            echo "::error::Missing LARK_ACCESS_TOKEN or LARK_SECRET in GitHub Actions Secrets."
+            exit 1
+          fi
+
+      - name: Run watchvuln
+        env:
+          LARK_ACCESS_TOKEN: ${{ secrets.LARK_ACCESS_TOKEN }}
+          LARK_SECRET: ${{ secrets.LARK_SECRET }}
+          MODE: ${{ github.event.inputs.mode || 'auto' }}
+        run: |
+          mkdir -p data
+          chmod +x bin/watchvuln
+
+          if [ "$MODE" = "test" ]; then
+            timeout 35s ./bin/watchvuln \
+              --db "sqlite3://${DB_FILE}" \
+              --sources "${SOURCES}" \
+              --no-github-search \
+              --lt "${LARK_ACCESS_TOKEN}" \
+              --ls "${LARK_SECRET}" \
+              --test
+            exit 0
+          fi
+
+          if [ "$MODE" = "reinit" ]; then
+            rm -f "${DB_FILE}"
+          fi
+
+          if [ ! -f "${DB_FILE}" ]; then
+            echo "Initializing baseline DB..."
+            set +e
+            ./bin/watchvuln \
+              --db "sqlite3://${DB_FILE}" \
+              --sources "${SOURCES}" \
+              --enable-cve-filter \
+              --no-github-search \
+              --no-sleep \
+              --lt "${LARK_ACCESS_TOKEN}" \
+              --ls "${LARK_SECRET}" \
+              -i 24h > init.log 2>&1 &
+            PID=$!
+            for _ in $(seq 1 120); do
+              if ! kill -0 "$PID" 2>/dev/null; then
+                break
+              fi
+              if grep -q "init finished" init.log 2>/dev/null; then
+                sleep 3
+                kill -INT "$PID" 2>/dev/null || true
+                break
+              fi
+              sleep 2
+            done
+            kill -INT "$PID" 2>/dev/null || true
+            wait "$PID" 2>/dev/null || true
+            cat init.log
+            set -e
+            if [ ! -f "${DB_FILE}" ]; then
+              echo "::error::Failed to initialize ${DB_FILE}"
+              exit 1
+            fi
+          else
+            echo "Running incremental diff (capped at 40s to stay under 1 min billed)..."
+            set +e
+            timeout 40s ./bin/watchvuln \
+              --db "sqlite3://${DB_FILE}" \
+              --sources "${SOURCES}" \
+              --enable-cve-filter \
+              --no-github-search \
+              --no-sleep \
+              --diff \
+              --lt "${LARK_ACCESS_TOKEN}" \
+              --ls "${LARK_SECRET}"
+            RC=$?
+            set -e
+            if [ "$RC" -ne 0 ] && [ "$RC" -ne 124 ]; then
+              exit "$RC"
+            fi
+            if [ "$RC" -eq 124 ]; then
+              echo "::warning::watchvuln diff hit 40s cap (slow source); finished sources were still saved and pushed."
+            fi
+          fi
+
+      - name: Save SQLite DB to single-commit state branch
+        if: (github.event.inputs.mode || 'auto') != 'test'
+        run: |
+          if [ -f "${DB_FILE}" ]; then
+            BEFORE=$(cat /tmp/db.sha256.before)
+            AFTER=$(sha256sum "${DB_FILE}" | awk '{print $1}')
+            if [ "$BEFORE" = "$AFTER" ]; then
+              echo "No DB change; skipping push."
+              exit 0
+            fi
+            TMP_DIR=$(mktemp -d)
+            cp "${DB_FILE}" "${TMP_DIR}/vuln_v3.sqlite3"
+            git checkout --orphan "${STATE_BRANCH}"
+            git rm -rf --quiet . || true
+            mkdir -p data
+            cp "${TMP_DIR}/vuln_v3.sqlite3" "${DB_FILE}"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f "${DB_FILE}"
+            git commit -m "chore: snapshot watchvuln db [skip ci]"
+            git push --force origin "${STATE_BRANCH}"
+          fi
