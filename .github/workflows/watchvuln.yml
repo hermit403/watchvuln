@@ -28,7 +28,8 @@ concurrency:
 env:
   TZ: Asia/Shanghai
   WATCHVULN_VERSION: v2.7.0
-  SOURCES: avd,ti,oscs,threatbook,seebug,struts2,kev,venustech,chaitin
+  # 海外 GitHub 机房实测稳定高速的 6 大源（全量增量约 10s 完成；avd/seebug/venustech 在海外 IP 下被拦截或解析失败且拖慢超时）
+  SOURCES: ti,oscs,threatbook,struts2,kev,chaitin
   DB_FILE: data/vuln_v3.sqlite3
   STATE_BRANCH: state
 
@@ -136,9 +137,8 @@ jobs:
               exit 1
             fi
           else
-            echo "Running incremental diff (capped at 40s to stay under 1 min billed)..."
-            set +e
-            timeout 40s ./bin/watchvuln \
+            echo "Running incremental diff..."
+            timeout 120s ./bin/watchvuln \
               --db "sqlite3://${DB_FILE}" \
               --sources "${SOURCES}" \
               --enable-cve-filter \
@@ -147,14 +147,6 @@ jobs:
               --diff \
               --lt "${LARK_ACCESS_TOKEN}" \
               --ls "${LARK_SECRET}"
-            RC=$?
-            set -e
-            if [ "$RC" -ne 0 ] && [ "$RC" -ne 124 ]; then
-              exit "$RC"
-            fi
-            if [ "$RC" -eq 124 ]; then
-              echo "::warning::watchvuln diff hit 40s cap (slow source); finished sources were still saved and pushed."
-            fi
           fi
 
       - name: Save SQLite DB to single-commit state branch
