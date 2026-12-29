@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
@@ -58,7 +58,7 @@ jobs:
 
       - name: Cache watchvuln binary
         id: cache-bin
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ./bin/watchvuln
           key: watchvuln-linux-amd64-${{ env.WATCHVULN_VERSION }}
