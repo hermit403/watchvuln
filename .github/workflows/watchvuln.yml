@@ -1,11 +1,7 @@
 name: WatchVuln Feishu Push
 
 on:
-  schedule:
-    # 北京时间 07:37 - 次日 01:07 每 15 分钟一次（错开整点/半点高峰；每天 71 次）
-    - cron: '37,52 23 * * *'
-    - cron: '7,22,37,52 0-16 * * *'
-    - cron: '7 17 * * *'
+  # 由外部 Cloudflare Workers Cron 定时调用 workflow_dispatch 触发（北京时间 07:30 - 次日 01:30，每 15 分钟一次）
   workflow_dispatch:
     inputs:
       mode:
